@@ -393,7 +393,7 @@ function card(now) {
   if (locked) { ctx.shadowColor = "rgba(233,196,106,0.55)"; ctx.shadowBlur = 50; }
   rr(x, y, s, s, 32); ctx.fillStyle = "#0b1a3c"; ctx.fill(); ctx.shadowBlur = 0;
   ctx.save(); rr(x, y, s, s, 32); ctx.clip();
-  const im = imgs[slot.idx]; if (im.complete) ctx.drawImage(im, x, y, s, s);
+  if (ready(slot.idx)) ctx.drawImage(imgs[slot.idx], x, y, s, s);
   if (locked && age < 0.25) { ctx.fillStyle = `rgba(255,255,255,${0.7 * (1 - age / 0.25)})`; ctx.fillRect(x, y, s, s); }
   ctx.restore();
   ctx.lineWidth = locked ? 10 : 6; ctx.strokeStyle = locked ? "#e9c46a" : "rgba(238,243,255,0.55)";
@@ -415,7 +415,7 @@ function label(text, x, cy, room, color = "#ffffff") {
 // a face: round when it sits in its row (k = 1), the card's rounded square while it flies there (k = 0)
 function thumb(i, t, k = 1, ring = "#e9c46a", lw = 4) {
   const r = 14 + (t.s / 2 - 14) * k;
-  ctx.save(); rr(t.x, t.y, t.s, t.s, r); ctx.clip(); if (imgs[i].complete) ctx.drawImage(imgs[i], t.x, t.y, t.s, t.s); ctx.restore();
+  ctx.save(); rr(t.x, t.y, t.s, t.s, r); ctx.clip(); if (ready(i)) ctx.drawImage(imgs[i], t.x, t.y, t.s, t.s); ctx.restore();
   ctx.lineWidth = lw; ctx.strokeStyle = ring; rr(t.x, t.y, t.s, t.s, r); ctx.stroke();
 }
 function rows(now) {
@@ -603,14 +603,37 @@ cv.addEventListener("pointerdown", e => {
 });
 $("spk").onclick = () => { audio(); setSpeaker(!speakerOn); };
 
-// wait for the embedded font and the pictures before anything is drawn
-$("go").disabled = true;
-const logoImg = $("logo");
+// ---- loading, built for phones ----
+// 1. Hebrew on canvas: some phone browsers ignore ctx.direction, so every Hebrew string gets an invisible
+//    right-to-left mark in front. Without it "מה דעתכם?" and "דמות 3 מתוך 10" come out scrambled.
+const RLM = "‏", HEB = /[֐-׿]/;
+["fillText", "strokeText"].forEach(fn => {
+  const orig = CanvasRenderingContext2D.prototype[fn];
+  CanvasRenderingContext2D.prototype[fn] = function (t, ...rest) { return orig.call(this, typeof t === "string" && HEB.test(t) ? RLM + t + RLM : t, ...rest); };
+});
+// 2. Nothing is drawn until the font really works and every portrait is decoded into memory.
+//    The cached layers (title, rows) are built only after that, and rebuilt if the font arrives late.
 const SAMPLE = "אבגדהוזחטיכלמנסעפצקרשת 0123456789 ?:";
-Promise.all([logoImg.decode().catch(() => {}),
-  ...["900 118px Rubik", "900 92px Rubik", "800 48px Rubik", "900 42px Rubik", "800 38px Rubik", "900 34px Rubik", "800 32px Rubik", "800 30px Rubik"].map(f => document.fonts.load(f, SAMPLE))])
-  .catch(() => {}).finally(() => {
-  $("go").disabled = false;
+const FONT_SPECS = ["900 92px Rubik", "900 68px Rubik", "900 118px Rubik", "800 48px Rubik", "900 42px Rubik", "800 38px Rubik", "900 36px Rubik", "900 34px Rubik", "800 32px Rubik", "800 30px Rubik"];
+const fontOk = () => FONT_SPECS.every(f => document.fonts.check(f, SAMPLE));
+async function waitFonts() {
+  for (let k = 0; k < 40 && !fontOk(); k++) {   // up to ~8 s, then go on with whatever the phone has
+    await Promise.all(FONT_SPECS.map(f => document.fonts.load(f, SAMPLE).catch(() => {})));
+    if (!fontOk()) await new Promise(r => setTimeout(r, 200));
+  }
+}
+let loaded = 0;
+function decodeOne(k) {
+  const im = imgs[k];
+  return im.decode().catch(() => new Promise(r => { if (im.complete) r(); else { im.onload = r; im.onerror = r; } }))
+    .then(() => window.createImageBitmap ? createImageBitmap(im).then(bm => { imgs[k] = bm; }).catch(() => {}) : 0)
+    .finally(() => { loaded++; });
+}
+const ready = k => { const im = imgs[k]; return im && (im instanceof ImageBitmap || (im.complete && im.naturalWidth > 0)); };
+const logoImg = $("logo");
+let builtWithFont = false;
+function buildLayers() {
+  builtWithFont = fontOk();
   staticLayer = layer(W, H, () => {
     bg(); rowsStatic();
     if (logoImg.complete && logoImg.naturalWidth) {   // channel logo, top left corner of the recorded frame
@@ -621,6 +644,31 @@ Promise.all([logoImg.decode().catch(() => {}),
   });
   titleGame = layer(W, 200, () => { ctx.translate(0, -150); puffy("דירוג עיוור", W / 2, 222, 68, "#ffffff", 8); puffy("דמויות האווטאר", W / 2, 318, 92, "#e9c46a", 12); });
   titleDone = layer(W, 200, () => { ctx.translate(0, -150); puffy("זה הדירוג שלי!", W / 2, 222, 68, "#ffffff", 8); puffy("מה דעתכם?", W / 2, 318, 92, "#e9c46a", 12); });
+}
+// a loading screen while the phone gets ready (no text, so it never shows in the wrong font)
+let loadingRaf = 0;
+function loadingFrame(now) {
+  const c = stageCtx;
+  c.fillStyle = "#0b1a3c"; c.fillRect(0, 0, W, H);
+  const k = loaded / CHARS.length;
+  c.lineWidth = 14; c.lineCap = "round";
+  c.strokeStyle = "rgba(238,243,255,0.12)"; c.beginPath(); c.arc(W / 2, H / 2, 90, 0, Math.PI * 2); c.stroke();
+  c.strokeStyle = "#e9c46a"; c.beginPath(); c.arc(W / 2, H / 2, 90, -Math.PI / 2 + now / 400, -Math.PI / 2 + now / 400 + Math.max(0.3, k * Math.PI * 2)); c.stroke();
+  loadingRaf = requestAnimationFrame(loadingFrame);
+}
+$("go").disabled = true; $("go").textContent = "טוען…";
+loadingRaf = requestAnimationFrame(loadingFrame);
+Promise.all([logoImg.decode().catch(() => {}), waitFonts(), ...CHARS.map((c, k) => decodeOne(k))])
+  .catch(() => {}).finally(() => {
+  cancelAnimationFrame(loadingRaf);
+  buildLayers();
+  $("go").disabled = false; $("go").textContent = "התחל";
   requestAnimationFrame(frame);
+  // if the font was still missing, rebuild the cached title and rows the moment it shows up
+  if (!builtWithFont) {
+    const retry = () => { if (!builtWithFont && fontOk()) buildLayers(); };
+    document.fonts.addEventListener && document.fonts.addEventListener("loadingdone", retry);
+    const iv = setInterval(() => { retry(); if (builtWithFont) clearInterval(iv); }, 500);
+  }
 });
 </script>
