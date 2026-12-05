@@ -88,6 +88,13 @@ button{font-family:inherit;font-weight:700}
 #again{background:#fff;color:var(--ink)}
 .fly{position:absolute;width:128px;height:128px;border-radius:50%;overflow:hidden;border:5px solid #fff;z-index:9;transform-origin:center}
 .fly img{width:100%;height:100%;object-fit:cover}
+#recopt{left:50%;top:560px;transform:translateX(-50%);border:0;border-radius:22px;padding:0 16px;min-height:40px;font-size:14px;cursor:pointer;background:rgba(7,10,32,.55);color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,.35);white-space:nowrap}
+#recopt[aria-pressed=true]{background:#d1103a;box-shadow:0 0 0 3px var(--ink)}
+#recopt[hidden],#finish[hidden],#recdot[hidden]{display:none}
+#finish{left:50%;top:598px;transform:translateX(-50%);border:0;border-radius:22px;padding:0 18px;min-height:40px;font-size:15px;cursor:pointer;background:#d1103a;color:#fff;box-shadow:0 0 0 3px var(--ink);white-space:nowrap}
+#recdot{right:12px;top:16px;font-size:14px;background:rgba(7,10,32,.6);border-radius:14px;padding:2px 10px 3px;z-index:10}
+#recdot::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff2d55;margin-left:6px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
 #mute{left:12px;top:12px;width:36px;height:36px;border-radius:50%;border:0;background:rgba(0,0,0,.35);color:#fff;font-size:16px;cursor:pointer;z-index:10}
 
 /* send dialog */
@@ -127,6 +134,9 @@ button{font-family:inherit;font-weight:700}
   <div class="ttl bot out">הצוות שלכם</div>
   <div id="endbar"><button id="snap">שמור תמונה</button><button id="send">שלחו ל־Top Master</button><button id="again">סבב חדש</button></div>
   <button id="mute" aria-label="צליל">🔊</button>
+  <button id="recopt" type="button" aria-pressed="false">הקלטת סרטון: כבויה</button>
+  <button id="finish" type="button" hidden>סיים הקלטה ושמור סרטון</button>
+  <div id="recdot" hidden>00:00</div>
 </div></div>
 <!-- Netlify finds this hidden copy at deploy time; the real submission is sent by the script below -->
 <form name="teams" data-netlify="true" netlify-honeypot="bot-field" hidden>
@@ -178,73 +188,89 @@ function fitName(el, text){
 const center = $("center"); center.style.top = (CY - 64) + "px";
 const badge = $("badge"); badge.style.top = (CY + 66) + "px";
 const cimg = $("cimg"), ctxt = $("ctxt");
-function centerText(html){ cimg.style.display = "none"; ctxt.style.display = "flex"; ctxt.innerHTML = html; }
-function showFace(i){ cimg.src = CHARS[i].img; cimg.style.display = "block"; ctxt.style.display = "none"; }
+const ST = { face: null, text: "load", badge: "", half: null, landT: -1e9, flashT: -1e9, fly: null };
+function centerText(html, kind){ ST.face = null; ST.text = kind; cimg.style.display = "none"; ctxt.style.display = "flex"; ctxt.innerHTML = html; }
+function showFace(i){ ST.face = i; cimg.src = CHARS[i].img; cimg.style.display = "block"; ctxt.style.display = "none"; }
+function setBadge(t){ ST.badge = t; badge.textContent = t; }
 
-// sound: tiny synth, no files
-let AC = null, muted = false;
-const ac = () => AC || (AC = new (window.AudioContext || window.webkitAudioContext)());
-function tone(f, d, type="square", vol=.06, f2){ if (muted || !AC) return; const a = AC, o = a.createOscillator(), g = a.createGain();
+// sound: tiny synth, no files. Each effect goes to the speaker and into the recording.
+let AC = null, recDest = null, sfxRec = null, sfxSpk = null, muted = false;
+function audio(){
+  if (!AC) { AC = new (window.AudioContext || window.webkitAudioContext)(); recDest = AC.createMediaStreamDestination();
+    sfxRec = AC.createGain(); sfxRec.gain.value = .45; sfxRec.connect(recDest);
+    sfxSpk = AC.createGain(); sfxSpk.connect(AC.destination); }
+  AC.resume(); return AC;
+}
+function tone(f, d, type="square", vol=.06, f2){ if (!AC) return; const a = AC, o = a.createOscillator(), g = a.createGain();
   o.type = type; o.frequency.setValueAtTime(f, a.currentTime); if (f2) o.frequency.exponentialRampToValueAtTime(f2, a.currentTime + d);
-  g.gain.setValueAtTime(vol, a.currentTime); g.gain.exponentialRampToValueAtTime(.0001, a.currentTime + d); o.connect(g).connect(a.destination); o.start(); o.stop(a.currentTime + d); }
+  g.gain.setValueAtTime(vol, a.currentTime); g.gain.exponentialRampToValueAtTime(.0001, a.currentTime + d);
+  o.connect(g); g.connect(sfxSpk); g.connect(sfxRec); o.start(); o.stop(a.currentTime + d); }
 const tick = () => tone(1100, .03, "square", .03);
 const boom = () => { tone(160, .45, "sawtooth", .12, 40); tone(880, .18, "triangle", .07, 1320); };
 const whoosh = () => tone(400, .35, "sine", .07, 1400);
-$("mute").onclick = e => { muted = !muted; e.target.textContent = muted ? "🔇" : "🔊"; };
+function setMuted(m){ muted = m; $("mute").textContent = m ? "🔇" : "🔊"; if (sfxSpk) sfxSpk.gain.value = m ? 0 : 1; }
+$("mute").onclick = () => setMuted(!muted);
 
 const rand = n => { const u = new Uint32Array(1); crypto.getRandomValues(u); return u[0] % n; };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const imgs = CHARS.map(c => { const i = new Image(); i.src = c.img; return i; });
 let phase = "load";   // load → idle → spin → stopping → fly → end
-Promise.all([document.fonts.load('700 20px "Fredoka"'), ...imgs.map(i => i.decode().catch(()=>{}))]).then(() => { phase = "idle"; centerText(`<span class="big">התחל</span>`); });
+Promise.all([document.fonts.load('700 20px "Fredoka"'), ...imgs.map(i => i.decode().catch(()=>{}))]).then(() => { phase = "idle"; centerText(`<span class="big">התחל</span>`, "idle"); });
 
-function setHalf(t){ $("htop").classList.toggle("dim", t === "th"); $("hbot").classList.toggle("dim", t === "me"); }
+function setHalf(t){ ST.half = t; $("htop").classList.toggle("dim", t === "th"); $("hbot").classList.toggle("dim", t === "me"); }
 
 // the spin runs until the player taps the character in the middle
 let left = [], turn = 0, spinTimer = null;
 function startSpin(){
   phase = "spin"; center.classList.add("tap"); center.setAttribute("aria-label", "עצור");
   const team = turn % 2 === 0 ? "me" : "th", slot = SL[team][turn >> 1];
-  setHalf(team); slot.classList.add("now"); badge.classList.add("on");
-  const step = () => { const i = left[rand(left.length)]; showFace(i); badge.textContent = CHARS[i].he; tick(); };
+  setHalf(team); slot.classList.add("now"); slot._now = true; badge.classList.add("on"); ST.badgeOn = true;
+  const step = () => { const i = left[rand(left.length)]; showFace(i); setBadge(CHARS[i].he); tick(); };
   step(); spinTimer = setInterval(step, 75);
 }
 async function stopSpin(){
   phase = "stopping"; clearInterval(spinTimer); center.classList.remove("tap");
-  for (const d of [100, 140, 190, 250, 330]) { const i = left[rand(left.length)]; showFace(i); badge.textContent = CHARS[i].he; tick(); await sleep(d); }
+  for (const d of [100, 140, 190, 250, 330]) { const i = left[rand(left.length)]; showFace(i); setBadge(CHARS[i].he); tick(); await sleep(d); }
   const pick = left.splice(rand(left.length), 1)[0];
-  showFace(pick); badge.textContent = CHARS[pick].he;
+  showFace(pick); setBadge(CHARS[pick].he);
   center.classList.remove("land"); void center.offsetWidth; center.classList.add("land");
   $("flash").animate([{opacity:.5},{opacity:0}], {duration:380}); boom();
-  await sleep(750);
+  ST.landT = ST.flashT = performance.now();
+  await sleep(2500);   // the user's talking time: the character waits in the middle before it flies
   phase = "fly";
   const team = turn % 2 === 0 ? "me" : "th", slot = SL[team][turn >> 1];
   await flyTo(pick, slot);
   turn++;
-  if (turn < 10) { await sleep(350); startSpin(); } else end();
+  if (turn < 10) { await sleep(600); startSpin(); } else end();
 }
 async function flyTo(i, slot){
   const fl = document.createElement("div"); fl.className = "fly"; fl.innerHTML = `<img src="${CHARS[i].img}">`;
   fl.style.left = (CX - 64) + "px"; fl.style.top = (CY - 64) + "px"; stage.appendChild(fl);
-  whoosh();
+  whoosh(); ST.fly = { i, dx: slot._x - CX, dy: slot._y - CY, t0: performance.now() };
   await fl.animate([{transform:"translate(0,0) scale(1)"},{transform:`translate(${slot._x - CX}px,${slot._y - CY}px) scale(${60/128})`}], {duration:560, easing:"cubic-bezier(.6,0,.3,1)", fill:"forwards"}).finished;
-  fl.remove();
-  slot.classList.remove("now"); slot.classList.add("full","pop"); slot._pick = i;
+  fl.remove(); ST.fly = null;
+  slot.classList.remove("now"); slot.classList.add("full","pop"); slot._pick = i; slot._now = false; slot._popT = performance.now();
   slot.querySelector(".c").insertAdjacentHTML("beforeend", `<img src="${CHARS[i].img}">`);
   fitName(slot.querySelector(".n"), CHARS[i].he);
 }
 function end(){
-  phase = "end"; setHalf(null); badge.classList.remove("on");
-  centerText(`<span class="w">מי מנצח?</span><span class="s">כתבו בתגובות</span>`);
+  phase = "end"; setHalf(null); badge.classList.remove("on"); ST.badgeOn = false;
+  if (rec && rec.state === "recording") $("finish").hidden = false;
+  centerText(`<span class="w">מי מנצח?</span><span class="s">כתבו בתגובות</span>`, "end");
   $("endbar").classList.add("on");
 }
 function reset(){
-  for (const t of ["me","th"]) SL[t].forEach(s => { s.className = "slot"; s._pick = null; s.querySelector(".c").innerHTML = `<div class="q">?</div>`; s.querySelector(".n").textContent = ""; });
+  for (const t of ["me","th"]) SL[t].forEach(s => { s.className = "slot"; s._pick = null; s._now = false; s.querySelector(".c").innerHTML = `<div class="q">?</div>`; s.querySelector(".n").textContent = ""; });
   $("endbar").classList.remove("on"); center.classList.add("tap"); center.setAttribute("aria-label", "התחל");
-  phase = "idle"; sent = false; centerText(`<span class="big">התחל</span>`);
+  phase = "idle"; sent = false; centerText(`<span class="big">התחל</span>`, "idle"); $("recopt").hidden = false; ST.half = null;
+}
+async function start(){
+  $("recopt").hidden = true;
+  if (recWanted) await startRecording();
+  left = CHARS.map((_, i) => i); turn = 0; startSpin();
 }
 function press(){
-  if (phase === "idle") { ac(); left = CHARS.map((_, i) => i); turn = 0; startSpin(); }
+  if (phase === "idle") { phase = "starting"; audio(); start(); }
   else if (phase === "spin") stopSpin();
 }
 center.onclick = press;
@@ -254,11 +280,11 @@ addEventListener("keydown", e => {
   if (e.key === " " || e.key === "Enter") { e.preventDefault(); press(); }
 });
 
-// ---- the finished board as an image, drawn fresh at 1080x1920 ----
-function boardCanvas(){
-  const S = 3, cv = document.createElement("canvas"); cv.width = W * S; cv.height = H * S;
-  const g = cv.getContext("2d"); g.scale(S, S); g.direction = "rtl";
-  const RLM = "‏";
+// ---- the scene drawn on a canvas: every frame while recording, and once for the saved image ----
+const RLM = "\u200F";
+const easeIO = t => t < .5 ? 4*t*t*t : 1 - Math.pow(-2*t + 2, 3) / 2;
+const backOut = t => { const c = 1.70158; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+function drawScene(g, now, final){
   const half = (top) => { g.save(); g.beginPath();
     if (top) { g.moveTo(0,0); g.lineTo(W,0); PTS.slice().reverse().forEach(([x,y]) => g.lineTo(x,y)); }
     else { PTS.forEach(([x,y],k) => k ? g.lineTo(x,y) : g.moveTo(x,y)); g.lineTo(W,H); g.lineTo(0,H); }
@@ -267,8 +293,14 @@ function boardCanvas(){
     if (top) { r.addColorStop(0,"#6b3f0a"); r.addColorStop(.45,"#3a1f3c"); r.addColorStop(1,"#160d33"); }
     else { r.addColorStop(0,"#0a5a86"); r.addColorStop(.45,"#0f2a63"); r.addColorStop(1,"#080d2c"); }
     g.fillStyle = r; g.fillRect(0,0,W,H);
-    g.strokeStyle = top ? "rgba(255,201,60,.13)" : "rgba(62,200,255,.13)"; g.lineWidth = 3;
-    for (let x = -400; x < 500; x += 80) { g.beginPath(); g.moveTo(x + 300, 0); g.lineTo(x, H); g.stroke(); }
+    const off = ((now / 2600) % 1) * 87 * (top ? -1 : 1);
+    g.lineWidth = 3;
+    for (let x = -480; x < 560; x += 87) {
+      g.strokeStyle = top ? "rgba(255,201,60,.13)" : "rgba(62,200,255,.13)";
+      g.beginPath(); g.moveTo(x + off + 300, 0); g.lineTo(x + off, H); g.stroke();
+      g.strokeStyle = top ? "rgba(255,140,60,.08)" : "rgba(120,140,255,.09)";
+      g.beginPath(); g.moveTo(x + off + 346, 0); g.lineTo(x + off + 46, H); g.stroke(); }
+    if (!final && ST.half && (ST.half === "th") === top) { g.fillStyle = "rgba(5,6,26,.42)"; g.fillRect(0,0,W,H); }
     g.restore(); };
   half(true); half(false);
   g.lineJoin = "round"; g.strokeStyle = "rgba(223,232,255,.35)"; g.lineWidth = 9; g.beginPath(); PTS.forEach(([x,y],k) => k ? g.lineTo(x,y) : g.moveTo(x,y)); g.stroke();
@@ -278,23 +310,97 @@ function boardCanvas(){
   g.fillStyle = "#ffc93c"; g.strokeStyle = "#070a20"; g.lineWidth = 2.5; g.beginPath();
   [[2,24],[4,6],[13,15],[20,2],[27,15],[36,6],[38,24]].forEach(([x,y],k) => k ? g.lineTo(162 + x*.9, 14 + y*.9) : g.moveTo(162 + x*.9, 14 + y*.9)); g.closePath(); g.stroke(); g.fill();
   text("הצוות שלי", CX, 66, 40, "#ffc93c", 8); text("הצוות שלכם", CX, 502, 40, "#3ec8ff", 8);
-  const disc = (x, y, r, img, ring, w) => { g.save(); g.beginPath(); g.arc(x, y, r + w/2 + 3, 0, 7); g.fillStyle = "#070a20"; g.fill();
-    g.beginPath(); g.arc(x, y, r, 0, 7); g.clip(); g.fillStyle = "#161a4a"; g.fillRect(x - r, y - r, 2*r, 2*r); if (img) g.drawImage(img, x - r, y - r, 2*r, 2*r); g.restore();
+  const disc = (x, y, r, img, ring, w, glow) => { g.save();
+    if (glow) { g.shadowColor = glow[0]; g.shadowBlur = glow[1]; }
+    g.beginPath(); g.arc(x, y, r + w/2 + 3, 0, 7); g.fillStyle = "#070a20"; g.fill(); g.restore();
+    g.save(); g.beginPath(); g.arc(x, y, r, 0, 7); g.clip(); g.fillStyle = "#161a4a"; g.fillRect(x - r, y - r, 2*r, 2*r); if (img) g.drawImage(img, x - r, y - r, 2*r, 2*r); g.restore();
     g.beginPath(); g.arc(x, y, r, 0, 7); g.strokeStyle = ring; g.lineWidth = w; g.stroke(); };
   for (const t of ["me","th"]) SL[t].forEach(s => {
     const col = t === "me" ? "#ffc93c" : "#3ec8ff";
-    disc(s._x, s._y, 28, s._pick != null ? imgs[s._pick] : null, col, 3.5);
+    if (s._pick != null) {
+      const k = final ? 1 : Math.min(1, (now - (s._popT || 0)) / 450), sc = .6 + .4 * backOut(k);
+      g.save(); g.translate(s._x, s._y); g.scale(sc, sc); disc(0, 0, 28, imgs[s._pick], col, 3.5, [col, 16]); g.restore();
+    } else if (s._now && !final) {
+      const p = (Math.sin(now / 1000 * Math.PI * 2) + 1) / 2;
+      disc(s._x, s._y, 28, null, "#fff", 4, [col, 14 + 26 * p]);
+      text("?", s._x, s._y + 1, 30, "#fff", 0);
+    } else {
+      disc(s._x, s._y, 28, null, "#161a4a", 3);
+      g.save(); g.setLineDash([5, 4]); g.beginPath(); g.arc(s._x, s._y, 28, 0, 7); g.strokeStyle = col; g.lineWidth = 3; g.stroke(); g.restore();
+      text("?", s._x, s._y + 1, 30, col, 0);
+    }
   });
   for (const t of ["me","th"]) SL[t].forEach(s => {
     if (s._pick != null) { const name = CHARS[s._pick].he; let fs = 14; g.font = `700 ${fs}px Fredoka`;
       while (g.measureText(name).width > 76 && fs > 10) g.font = `700 ${--fs}px Fredoka`;
       text(name, s._x, s._y + 25, fs, "#fff", 4); }
   });
-  disc(CX, CY, 58, null, "#ff2d55", 6);
-  text("מי מנצח?", CX, CY - 8, 25, "#fff", 6); text("כתבו בתגובות", CX, CY + 20, 15, "#ffd0da", 5);
-  text("Top Master", CX, 600, 18, "#fff", 5);
-  return cv;
+  // the center
+  const hal = g.createRadialGradient(CX, CY, 0, CX, CY, 90); hal.addColorStop(0, "rgba(255,45,85,.5)"); hal.addColorStop(1, "rgba(255,45,85,0)");
+  g.fillStyle = hal; g.beginPath(); g.arc(CX, CY, 90, 0, 7); g.fill();
+  if (!final) { g.save(); g.translate(CX, CY); g.rotate(now / 9000 * Math.PI * 2); g.setLineDash([7, 5]); g.beginPath(); g.arc(0, 0, 79, 0, 7);
+    g.strokeStyle = "rgba(255,45,85,.85)"; g.lineWidth = 3; g.stroke(); g.restore(); }
+  const lk = Math.min(1, (now - ST.landT) / 500), lsc = final ? 1 : 1.25 - .25 * backOut(lk);
+  const showImg = !final && ST.face != null;
+  g.save(); g.translate(CX, CY); g.scale(lsc, lsc); disc(0, 0, 58, showImg ? imgs[ST.face] : null, "#ff2d55", 6, ["rgba(255,45,85,.8)", 40]); g.restore();
+  if (final || ST.text === "end" && ST.face == null) { text("מי מנצח?", CX, CY - 8, 25, "#fff", 6); text("כתבו בתגובות", CX, CY + 20, 15, "#ffd0da", 5); }
+  else if (ST.face == null) text(ST.text === "idle" ? "התחל" : "טוען…", CX, CY + 2, 34, "#fff", 7);
+  if (!final && ST.badgeOn) { g.font = "700 19px Fredoka"; const bw = g.measureText(ST.badge).width + 36, by = CY + 66;
+    g.fillStyle = "#070a20"; g.beginPath(); g.roundRect(CX - bw/2 - 3, by - 16, bw + 6, 32, 16); g.fill();
+    g.fillStyle = "#d1103a"; g.beginPath(); g.roundRect(CX - bw/2, by - 13, bw, 26, 13); g.fill(); text(ST.badge, CX, by, 19, "#fff", 0); }
+  if (!final && ST.fly) { const k = Math.min(1, (now - ST.fly.t0) / 560), e = easeIO(k), sc = 1 + (60/128 - 1) * e;
+    g.save(); g.translate(CX + ST.fly.dx * e, CY + ST.fly.dy * e); g.scale(sc, sc); disc(0, 0, 59, imgs[ST.fly.i], "#fff", 5); g.restore(); }
+  if (!final) { const fa = .5 * (1 - (now - ST.flashT) / 380); if (fa > 0) { g.fillStyle = `rgba(255,255,255,${fa})`; g.fillRect(0, 0, W, H); } }
+  if (final) text("Top Master", CX, 600, 18, "#fff", 5);
 }
+function boardCanvas(){
+  const S = 3, cv = document.createElement("canvas"); cv.width = W * S; cv.height = H * S;
+  const g = cv.getContext("2d"); g.scale(S, S); g.direction = "rtl"; drawScene(g, performance.now(), true); return cv;
+}
+
+// ---- recording: the live canvas + game sounds + the microphone, saved as a video file ----
+let recWanted = false, rec = null, chunks = [], recStart = 0, micStream = null, recTimer = 0, recRAF = 0, mime = "";
+function setRecOpt(on){ recWanted = on; const b = $("recopt"); b.textContent = on ? "הקלטת סרטון: פועלת" : "הקלטת סרטון: כבויה"; b.setAttribute("aria-pressed", on ? "true" : "false"); }
+$("recopt").onclick = () => setRecOpt(!recWanted);
+async function startRecording(){
+  audio();
+  const cv = document.createElement("canvas"); cv.width = 1080; cv.height = 1920;
+  const g = cv.getContext("2d"); g.scale(3, 3); g.direction = "rtl";
+  const loop = () => { drawScene(g, performance.now(), false); recRAF = requestAnimationFrame(loop); }; loop();
+  let micOk = false;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+    const mg = AC.createGain(); mg.gain.value = 1.4; AC.createMediaStreamSource(micStream).connect(mg); mg.connect(recDest); micOk = true;
+    if (sfxSpk) sfxSpk.gain.value = 0;   // the speaker goes quiet so the mic does not catch the game twice
+  } catch (e) { micOk = false; }
+  const stream = new MediaStream([...cv.captureStream(30).getVideoTracks(), ...recDest.stream.getAudioTracks()]);
+  const kinds = ["video/mp4;codecs=avc1,mp4a.40.2", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
+  mime = kinds.find(k => window.MediaRecorder && MediaRecorder.isTypeSupported(k)) || "";
+  try { rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 8000000 } : {}); }
+  catch (e) { rec = null; cancelAnimationFrame(recRAF); return; }
+  chunks = []; rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.start(1000); recStart = performance.now();
+  const dot = $("recdot"); dot.hidden = false; dot.title = micOk ? "המיקרופון מחובר" : "בלי מיקרופון";
+  recTimer = setInterval(() => { const t = Math.floor((performance.now() - recStart) / 1000);
+    dot.textContent = `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}${micOk ? "" : " · בלי מיקרופון"}`; }, 250);
+}
+function stopRecording(){
+  if (!rec || rec.state === "inactive") return;
+  rec.onstop = saveVideo; rec.stop(); clearInterval(recTimer);
+  setTimeout(() => cancelAnimationFrame(recRAF), 300);
+  if (micStream) micStream.getTracks().forEach(t => t.stop());
+  setMuted(muted); $("finish").hidden = true; $("recdot").hidden = true;
+}
+async function saveVideo(){
+  const type = mime.startsWith("video/mp4") ? "video/mp4" : "video/webm";
+  const blob = new Blob(chunks, { type }), name = `teams-${stamp()}.${type === "video/mp4" ? "mp4" : "webm"}`;
+  const file = new File([blob], name, { type });
+  try { if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); return; } }
+  catch (e) { if (e && e.name === "AbortError") return; }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+$("finish").onclick = stopRecording;
+
 const stamp = () => new Date().toISOString().slice(0,16).replace(/[-:T]/g, "");
 $("snap").onclick = () => boardCanvas().toBlob(async blob => {
   if (!blob) return;
